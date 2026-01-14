@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Capture before/after screenshots of Zed for fractional-scale text rendering comparisons.
+
+This is intended for Linux Wayland setups (e.g. 115% display scaling) to capture what a user sees.
+It builds two git refs via worktrees, launches each Zed build with an isolated user data dir and
+a deterministic settings.json, then captures screenshots via grim/slurp.
+
+Usage:
+  script/capture-font-rendering-screenshots [--before REF] [--after REF] [--out DIR]
+
+Defaults:
+  --before HEAD^
+  --after  HEAD
+  --out    target/7992_screenshots/<before_sha>_to_<after_sha>
+
+Requirements (Wayland):
+  - grim
+  - slurp (optional but recommended; without it we capture the full screen)
+
+Notes:
+  - You must configure your compositor's fractional scaling (e.g. 115%) yourself.
+  - This script asks you to press Enter before capturing so you can confirm the window is stable.
+EOF
+}
+
+before_ref="HEAD^"
+after_ref="HEAD"
+out_dir=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --before)
+      before_ref="${2:-}"; shift 2 ;;
+    --after)
+      after_ref="${2:-}"; shift 2 ;;
+    --out)
+      out_dir="${2:-}"; shift 2 ;;
+    -h|--help)
+      usage; exit 0 ;;
+    *)
+      echo "Unknown arg: $1" >&2
+      usage
+      exit 2 ;;
+  esac
+done
+
+repo_root="$(git rev-parse --show-toplevel)"
+before_sha="$(git rev-parse --short=12 "$before_ref")"
+after_sha="$(git rev-parse --short=12 "$after_ref")"
+
+if [[ -z "$out_dir" ]]; then
+  out_dir="$repo_root/target/7992_screenshots/${before_sha}_to_${after_sha}"
+fi
+
+mkdir -p "$out_dir"
+
+if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+  echo "This helper currently expects Wayland (WAYLAND_DISPLAY is not set)." >&2
+  echo "If you're on X11, capture screenshots manually (or adapt this script for your tooling)." >&2
+  exit 1
+fi
+
+if ! command -v grim >/dev/null 2>&1; then
+  echo "Missing dependency: grim" >&2
+  exit 1
+fi
+
+tmp_worktrees="$(mktemp -d "$out_dir/worktrees.XXXXXX")"
+cleanup() {
+  set +e
+  git -C "$repo_root" worktree remove --force "$tmp_worktrees/before" >/dev/null 2>&1
+  git -C "$repo_root" worktree remove --force "$tmp_worktrees/after" >/dev/null 2>&1
+  rm -rf "$tmp_worktrees"
+}
+trap cleanup EXIT
+
+git -C "$repo_root" worktree add -f "$tmp_worktrees/before" "$before_ref" >/dev/null
+git -C "$repo_root" worktree add -f "$tmp_worktrees/after" "$after_ref" >/dev/null
+
+project_dir="$out_dir/project"
+mkdir -p "$project_dir"
+fixture_file="$project_dir/rendering_fixture.rs"
+cat >"$fixture_file" <<'EOF'
+// Fractional scaling rendering fixture
+fn main() {
+    let m = "mmmmmmmmmmmmmmmmmmmm";
+    let w = "WWWWWWWWWWWWWWWWWWWW";
+    let mix = "ilI1|![]{}()<> != == -> =>";
+    println!("{m}\n{w}\n{mix}");
+}
+EOF
+
+write_settings() {
+  local user_data_dir="$1"
+  mkdir -p "$user_data_dir/config"
+  cat >"$user_data_dir/config/settings.json" <<'EOF'
+{
+  "theme": { "mode": "dark", "dark": "One Dark", "light": "One Light" },
+  "buffer_font_family": ".ZedMono",
+  "buffer_font_size": 16,
+  "text_rendering_mode": "grayscale",
+  "cursor_blink": false
+}
+EOF
+}
+
+build_zed() {
+  local worktree="$1"
+  local target_dir="$2"
+  cargo -q build -p zed --bin zed --release --target-dir "$target_dir" --manifest-path "$worktree/Cargo.toml"
+}
+
+capture() {
+  local label="$1"
+  local zed_bin="$2"
+  local user_data_dir="$3"
+  local out_png="$4"
+
+  write_settings "$user_data_dir"
+
+  echo ""
+  echo "Launching: $label ($zed_bin)"
+  echo "User data: $user_data_dir"
+  echo "Output:    $out_png"
+  echo ""
+  echo "Make sure:"
+  echo "  - Your display scale is set to the fractional value you want (e.g. 115%)."
+  echo "  - Zed is at default zoom (no editor zoom)."
+  echo ""
+
+  ZED_STATELESS=1 "$zed_bin" --user-data-dir "$user_data_dir" "$project_dir" "$fixture_file" \
+    >"$out_dir/$label.stdout.log" 2>"$out_dir/$label.stderr.log" &
+  zed_pid=$!
+
+  sleep 5
+  read -r -p "When the Zed window looks stable, press Enter to capture... " _
+
+  if command -v slurp >/dev/null 2>&1; then
+    grim -g "$(slurp)" "$out_png"
+  else
+    echo "slurp not found; capturing full screen via grim. Crop as needed." >&2
+    grim "$out_png"
+  fi
+
+  kill "$zed_pid" >/dev/null 2>&1 || true
+  wait "$zed_pid" >/dev/null 2>&1 || true
+}
+
+before_target="$out_dir/target_before"
+after_target="$out_dir/target_after"
+
+echo "Building before ($before_ref => $before_sha)..."
+build_zed "$tmp_worktrees/before" "$before_target"
+
+echo "Building after  ($after_ref => $after_sha)..."
+build_zed "$tmp_worktrees/after" "$after_target"
+
+capture "before" "$before_target/release/zed" "$out_dir/user_data_before" "$out_dir/before.png"
+capture "after" "$after_target/release/zed" "$out_dir/user_data_after" "$out_dir/after.png"
+
+cat <<EOF
+
+Done.
+Screenshots:
+  $out_dir/before.png
+  $out_dir/after.png
+
+Logs:
+  $out_dir/before.stderr.log
+  $out_dir/after.stderr.log
+
+PR description snippet:
+| Before | After |
+| --- | --- |
+| <attach before.png> | <attach after.png> |
+EOF
+
