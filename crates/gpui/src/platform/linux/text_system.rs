@@ -21,7 +21,7 @@ use smallvec::SmallVec;
 use std::{borrow::Cow, sync::Arc};
 use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
-    zeno::{Format, Transform, Vector},
+    zeno::{Format, Vector},
 };
 
 pub(crate) struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
@@ -324,17 +324,17 @@ impl CosmicTextSystemState {
     ) -> Result<swash::scale::image::Image> {
         let loaded_font = &self.loaded_fonts[params.font_id.0];
         let font_ref = loaded_font.font.as_swash();
-        let pixel_size = params.font_size.0;
+        let physical_pixel_size = params.font_size.0 * params.scale_factor;
 
         let subpixel_offset = Vector::new(
-            params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor,
-            params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
+            params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32,
+            params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32,
         );
 
         let mut scaler = self
             .swash_scale_context
             .builder(font_ref)
-            .size(pixel_size)
+            .size(physical_pixel_size)
             .hint(true)
             .build();
 
@@ -349,14 +349,6 @@ impl CosmicTextSystemState {
         };
 
         let mut renderer = Render::new(sources);
-        renderer.transform(Some(Transform {
-            xx: params.scale_factor,
-            xy: 0.0,
-            yx: 0.0,
-            yy: params.scale_factor,
-            x: 0.0,
-            y: 0.0,
-        }));
 
         if params.subpixel_rendering {
             // There seems to be a bug in Swash where the B and R values are swapped.
@@ -610,4 +602,71 @@ fn face_info_into_properties(
 fn check_is_known_emoji_font(postscript_name: &str) -> bool {
     // TODO: Include other common emoji fonts
     postscript_name == "NotoColorEmoji"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    const LILEX_REGULAR: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../assets/fonts/lilex/Lilex-Regular.ttf"
+    ));
+
+    #[test]
+    fn glyph_rasterization_matches_physical_font_size_at_fractional_scale() {
+        let text_system = CosmicTextSystem::new();
+        text_system
+            .add_fonts(vec![Cow::Borrowed(LILEX_REGULAR)])
+            .unwrap();
+
+        let font = Font {
+            family: "Lilex".into(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight::default(),
+            style: FontStyle::default(),
+        };
+
+        let font_id = text_system.font_id(&font).unwrap();
+        let glyph_id = text_system.glyph_for_char(font_id, 'm').unwrap();
+
+        let font_size = Pixels::from(16.0);
+        let scale_factor = 1.15;
+        let physical_font_size = Pixels::from(font_size.0 * scale_factor);
+
+        for subpixel_variant_x in 0..SUBPIXEL_VARIANTS_X {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size,
+                subpixel_variant: Point {
+                    x: subpixel_variant_x,
+                    y: 0,
+                },
+                scale_factor,
+                is_emoji: false,
+                subpixel_rendering: false,
+            };
+
+            let mut state = text_system.0.write();
+            let image = state.render_glyph_image(&params).unwrap();
+            let expected = state
+                .render_glyph_image(&RenderGlyphParams {
+                    font_id,
+                    glyph_id,
+                    font_size: physical_font_size,
+                    subpixel_variant: params.subpixel_variant,
+                    scale_factor: 1.0,
+                    is_emoji: params.is_emoji,
+                    subpixel_rendering: params.subpixel_rendering,
+                })
+                .unwrap();
+
+            assert_eq!(image.content, expected.content);
+            assert_eq!(image.placement, expected.placement);
+            assert_eq!(image.data, expected.data);
+        }
+    }
 }
